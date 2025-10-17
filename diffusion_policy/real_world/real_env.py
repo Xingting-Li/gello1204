@@ -24,6 +24,17 @@ from diffusion_policy.common.cv2_util import (
 # Import AG95 gripper
 from utils.pyDHgripper.pyDHgripper.AG95 import Gripper
 
+DEFAULT_OBS_KEY_MAP = {
+    # robot
+    'ActualTCPPose': 'robot_eef_pose',
+    'ActualTCPSpeed': 'robot_eef_pose_vel',
+    'ActualQ': 'robot_joint',
+    'ActualQd': 'robot_joint_vel',
+    # timestamps
+    'step_idx': 'step_idx',
+    'timestamp': 'timestamp'
+}
+
 
 class OptimizedGripperReader:
     """Optimized gripper reader with reduced latency for AG95"""
@@ -63,17 +74,6 @@ class OptimizedGripperReader:
             return self.last_pos, self.last_time
         return self.read_pos_fast()
 
-DEFAULT_OBS_KEY_MAP = {
-    # robot
-    'ActualTCPPose': 'robot_eef_pose',
-    'ActualTCPSpeed': 'robot_eef_pose_vel',
-    'ActualQ': 'robot_joint',
-    'ActualQd': 'robot_joint_vel',
-    'ActualGripper': 'robot_gripper',
-    # timestamps
-    'step_idx': 'step_idx',
-    'timestamp': 'timestamp'
-}
 
 def ur7e_fk(joints):
     """

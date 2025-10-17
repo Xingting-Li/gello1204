@@ -151,7 +151,7 @@ class RTDEInterpolationController(mp.Process):
         message = {
             'cmd': Command.STOP.value
         }
-        self.input_queue.put(message)
+        self.input_queue.put(message)  # type: ignore
         if wait:
             self.stop_wait()
 
@@ -263,12 +263,12 @@ class RTDEInterpolationController(mp.Process):
             last_waypoint_time = curr_t
             last_joint_waypoint_time = curr_t
             pose_interp = PoseTrajectoryInterpolator(
-                times=[curr_t],
-                poses=[curr_pose]
+                times=[curr_t],  # type: ignore
+                poses=[curr_pose]  # type: ignore
             )
             joint_interp = JointTrajectoryInterpolator(
-                times=[curr_t],
-                joint_positions=[curr_joints]
+                times=[curr_t],  # type: ignore
+                joint_positions=[curr_joints]  # type: ignore
             )
             use_joint_control = False  # Flag to switch between pose and joint control
             
@@ -289,7 +289,7 @@ class RTDEInterpolationController(mp.Process):
                     assert rtde_c.servoJ(joint_command, vel, acc, dt, self.lookahead_time, self.gain)
                 else:
                     # Use pose control
-                    pose_command = pose_interp(t_now)
+                    pose_command = pose_interp(t_now)  # type: ignore
                     vel = 0.5
                     acc = 0.5
                     assert rtde_c.servoL(pose_command, 
@@ -310,12 +310,13 @@ class RTDEInterpolationController(mp.Process):
                     commands = self.input_queue.get_all()
                     n_cmd = len(commands['cmd'])
                 except Empty:
+                    commands = None
                     n_cmd = 0
 
                 # execute commands
                 for i in range(n_cmd):
                     command = dict()
-                    for key, value in commands.items():
+                    for key, value in commands.items():  # type: ignore
                         command[key] = value[i]
                     cmd = command['cmd']
 
@@ -340,6 +341,8 @@ class RTDEInterpolationController(mp.Process):
                             max_rot_speed=self.max_rot_speed
                         )
                         last_waypoint_time = t_insert
+                        # Switch to pose control mode
+                        use_joint_control = False
                         if self.verbose:
                             print("[RTDEPositionalController] New pose target:{} duration:{}s".format(
                                 target_pose, duration))
@@ -358,6 +361,8 @@ class RTDEInterpolationController(mp.Process):
                             last_waypoint_time=last_waypoint_time
                         )
                         last_waypoint_time = target_time
+                        # Switch to pose control mode
+                        use_joint_control = False
                     elif cmd == Command.SERVOJ.value:
                         target_joints = command['target_joints']
                         target_time = float(command['target_time'])

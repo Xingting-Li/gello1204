@@ -169,21 +169,21 @@ class MultiRealsense:
 
         if exposure is None and gain is None:
             # auto exposure
-            self.set_color_option(rs.option.enable_auto_exposure, 1.0)
+            self.set_color_option(rs.option.enable_auto_exposure, 1.0)  # type: ignore
         else:
             # manual exposure
-            self.set_color_option(rs.option.enable_auto_exposure, 0.0)
+            self.set_color_option(rs.option.enable_auto_exposure, 0.0)  # type: ignore
             if exposure is not None:
-                self.set_color_option(rs.option.exposure, exposure)
+                self.set_color_option(rs.option.exposure, exposure)  # type: ignore
             if gain is not None:
-                self.set_color_option(rs.option.gain, gain)
+                self.set_color_option(rs.option.gain, gain)  # type: ignore
     
     def set_white_balance(self, white_balance=None):
         if white_balance is None:
-            self.set_color_option(rs.option.enable_auto_white_balance, 1.0)
+            self.set_color_option(rs.option.enable_auto_white_balance, 1.0)  # type: ignore
         else:
-            self.set_color_option(rs.option.enable_auto_white_balance, 0.0)
-            self.set_color_option(rs.option.white_balance, white_balance)
+            self.set_color_option(rs.option.enable_auto_white_balance, 0.0)  # type: ignore
+            self.set_color_option(rs.option.white_balance, white_balance)  # type: ignore
     
     def get_intrinsics(self):
         return np.array([c.get_intrinsics() for c in self.cameras.values()])
@@ -215,10 +215,14 @@ class MultiRealsense:
             camera.restart_put(start_time)
 
 
-def repeat_to_list(x, n: int, cls):
+def repeat_to_list(x, n: int, cls) -> list:
     if x is None:
         x = [None] * n
-    if isinstance(x, cls):
+    # Special handling for Callable type since isinstance doesn't work with typing.Callable
+    if cls == Callable:
+        if callable(x):
+            x = [x] * n
+    elif isinstance(x, cls):
         x = [x] * n
     assert len(x) == n
     return x

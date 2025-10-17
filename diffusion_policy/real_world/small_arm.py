@@ -21,7 +21,7 @@ class SmallArm(mp.Process):
         # Example data: 6 joints + 1 gripper
         example = {
             'joint_angles': np.zeros((7,), dtype=dtype),
-            'receive_timestamp': time.time()
+            'receive_timestamp': np.float32(time.time())
         }
         ring_buffer = SharedMemoryRingBuffer.create_from_examples(
             shm_manager=shm_manager, 
@@ -62,7 +62,7 @@ class SmallArm(mp.Process):
         joint_angles = np.zeros((7,), dtype=self.dtype)
         self.ring_buffer.put({
             'joint_angles': joint_angles,
-            'receive_timestamp': time.time()
+            'receive_timestamp': np.float32(time.time())  # type: ignore
         })
         self.ready_event.set()
 
@@ -73,6 +73,6 @@ class SmallArm(mp.Process):
             joint_angles = np.random.rand(7) * 2 * np.pi - np.pi  # Example
             self.ring_buffer.put({
                 'joint_angles': joint_angles,
-                'receive_timestamp': time.time()
+                'receive_timestamp': np.float32(time.time())  # type: ignore
             })
             time.sleep(1/self.frequency)
