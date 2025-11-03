@@ -38,7 +38,7 @@ def test_basic_components():
 
     # Test basic imports
     try:
-        from diffusion_policy.real_world.rtde_interpolation_controller_force import RTDEInterpolationController
+        from diffusion_policy.real_world.rtde_interpolation_controller_force_1029 import RTDEInterpolationController
         print("✓ RTDE controller import successful")
     except Exception as e:
         print(f"✗ RTDE controller import failed: {e}")

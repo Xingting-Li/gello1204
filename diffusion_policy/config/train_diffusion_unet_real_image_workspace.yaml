@@ -111,9 +111,9 @@ training:
   # training loop control
   # in epochs
   rollout_every: 50
-  checkpoint_every: 50
-  val_every: 1
-  sample_every: 5
+  checkpoint_every: 100  # Reduced frequency to save disk space
+  val_every: 10  # Reduced frequency
+  sample_every: 50  # Reduced frequency
   # steps per epoch
   max_train_steps: null
   max_val_steps: null
@@ -133,7 +133,7 @@ checkpoint:
   topk:
     monitor_key: train_loss
     mode: min
-    k: 5
+    k: 2  # Keep only 2 best checkpoints to save disk space
     format_str: 'epoch={epoch:04d}-train_loss={train_loss:.3f}.ckpt'
   save_last_ckpt: True
   save_last_snapshot: False

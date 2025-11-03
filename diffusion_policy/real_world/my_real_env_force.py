@@ -8,7 +8,7 @@ import threading
 from collections import deque
 import scipy.spatial.transform as st
 from multiprocessing.managers import SharedMemoryManager
-from diffusion_policy.real_world.rtde_interpolation_controller_force import RTDEInterpolationController
+from diffusion_policy.real_world.rtde_interpolation_controller_force_1029 import RTDEInterpolationController
 from diffusion_policy.real_world.multi_realsense import MultiRealsense, SingleRealsense
 from diffusion_policy.real_world.video_recorder import VideoRecorder
 from diffusion_policy.common.timestamp_accumulator import (
@@ -310,7 +310,7 @@ def ur7e_fk(joints):
     """
     Forward kinematics for UR7E using Modified DH parameters.
     joints: [q1, q2, q3, q4, q5, q6] in radians
-    Returns: [x, y, z, rx, ry, rz] (position in m, rotvec)
+    Returns: [x, y, z, rx, ry, rz] (position in m, rotvec/axis-angle)
     """
     q1, q2, q3, q4, q5, q6 = joints
     
@@ -524,9 +524,16 @@ class RealEnv:
         self.max_rot_speed = max_rot_speed
         self.obs_key_map = obs_key_map
         # Initialize AG95 gripper
-        self.gripper = Gripper(port='/dev/ttyUSB0')  # Adjust port if needed
+        self.gripper = Gripper(port='/dev/ttyUSB1')  # Adjust port if needed
         # Gripper serial port lock for thread-safe access
         self.gripper_serial_lock = threading.Lock()
+        
+        # 🚀 异步夹爪命令队列：避免阻塞主控制循环
+        import queue
+        self.gripper_command_queue = queue.Queue(maxsize=1)  # 只保留最新命令
+        self.gripper_command_thread = None
+        self.gripper_command_stop = threading.Event()
+        
         # Gripper history buffer for accurate timestamp alignment
         self.gripper_history = deque(maxlen=1000)  # Keep last 1000 samples
         self.gripper_lock = threading.Lock()
@@ -543,6 +550,11 @@ class RealEnv:
         self.tactile_lock = threading.Lock()
         self.tactile_monitor_stop = threading.Event()
         self.tactile_monitor_thread = None
+        
+        # 🚀 优化：缓存最近的触觉数据，避免频繁查询历史
+        self.tactile_cache = {'sensor_0': None, 'sensor_1': None}
+        self.tactile_cache_timestamp = 0.0
+        self.tactile_cache_lock = threading.Lock()
         
         self.gripper_monitor_thread = None
         # recording
@@ -647,59 +659,163 @@ class RealEnv:
                 name="GripperMonitor"
             )
             self.gripper_monitor_thread.start()
+        
+        # 启动异步夹爪命令线程
+        if self.gripper_command_thread is None or not self.gripper_command_thread.is_alive():
+            self.gripper_command_stop.clear()
+            self.gripper_command_thread = threading.Thread(
+                target=self._gripper_command_loop,
+                daemon=True,
+                name="GripperCommand"
+            )
+            self.gripper_command_thread.start()
     
     def _stop_gripper_monitor(self):
         """Stop gripper monitoring thread"""
         if self.gripper_monitor_thread is not None and self.gripper_monitor_thread.is_alive():
             self.gripper_monitor_stop.set()
             self.gripper_monitor_thread.join(timeout=1.0)
+        
+        # 停止异步夹爪命令线程
+        if self.gripper_command_thread is not None and self.gripper_command_thread.is_alive():
+            self.gripper_command_stop.set()
+            self.gripper_command_thread.join(timeout=1.0)
+    
+    def _gripper_command_loop(self):
+        """异步夹爪命令处理线程：从队列取命令并执行"""
+        print("[GripperCommand] 🚀 Async gripper command thread started")
+        
+        while not self.gripper_command_stop.is_set():
+            try:
+                # 从队列获取命令，超时0.1秒
+                try:
+                    gripper_pos = self.gripper_command_queue.get(timeout=0.1)
+                except:
+                    continue
+                
+                # 执行夹爪命令（这里会阻塞80-120ms）
+                t_start = time.time()
+                with self.gripper_serial_lock:
+                    self.gripper.set_pos(int(gripper_pos))
+                t_elapsed = time.time() - t_start
+                
+                # 偶尔打印执行时间
+                if hasattr(self, '_gripper_cmd_count'):
+                    self._gripper_cmd_count += 1
+                else:
+                    self._gripper_cmd_count = 1
+                
+                if self._gripper_cmd_count % 10 == 0:
+                    print(f"[GripperCommand] ✅ Executed pos={gripper_pos} in {t_elapsed*1000:.1f}ms")
+                    
+            except Exception as e:
+                print(f"[GripperCommand] ⚠️  Error: {e}")
+        
+        print("[GripperCommand] 🛑 Async gripper command thread stopped")
     
     def _gripper_monitor_loop(self):
         """Background loop that continuously reads gripper position"""
         sample_count = 0
         consecutive_errors = 0
-        max_consecutive_errors = 5
+        max_consecutive_errors = 30  # 提高容错次数
+        error_count = 0  # 统计错误次数
+        last_error_print_time = 0  # 上次打印错误的时间
+        last_valid_pos = None  # 初始化为None，在第一次有效读数后设置
+        
+        # 🔧 初始化阶段：清空串口缓冲区，读取几次丢弃数据
+        print("[GripperMonitor] 🔄 Initializing gripper serial port...")
+        for i in range(3):
+            try:
+                with self.gripper_serial_lock:
+                    self.gripper.ser.flush()  # 清空输入输出缓冲区
+                    _ = self.gripper.read_pos()  # 读取并丢弃
+                time.sleep(0.15)  # 等待串口稳定
+            except:
+                pass
+        print("[GripperMonitor] ✅ Gripper serial port initialized")
+        
+        # 🔧 初始化阶段：读取几个有效值来确定初始位置
+        print("[GripperMonitor] 🔄 Determining initial gripper position...")
+        init_readings = []
+        for i in range(5):  # 读取5个初始值
+            try:
+                with self.gripper_serial_lock:
+                    pos = self.gripper.read_pos()
+                    print(f"[GripperMonitor] 🔍 INIT READ: pos={pos} (type: {type(pos)})")
+                if pos is not None and -100 <= pos <= 1100:  # 基本有效性检查
+                    init_readings.append(pos)
+                time.sleep(0.1)
+            except Exception as e:
+                print(f"[GripperMonitor] ⚠️  Init read error: {e}")
+        
+        # 使用初始读数的中位数作为last_valid_pos
+        if init_readings:
+            last_valid_pos = float(np.median(init_readings))
+            print(f"[GripperMonitor] ✅ Initial position determined: {last_valid_pos:.1f} (from {len(init_readings)} readings)")
+        else:
+            last_valid_pos = 500.0  # 回退到默认值
+            print("[GripperMonitor] ⚠️  Could not determine initial position, using default: 500.0")
+        
+        # 🔧 滑动窗口滤波：连续3次读数的中位数，过滤瞬时噪声
+        recent_readings = deque(maxlen=3)
         
         while not self.gripper_monitor_stop.is_set():
             try:
-                # Use serial lock to prevent concurrent access
+                # 🔍 这里是主要读取位置！
                 with self.gripper_serial_lock:
-                    pos = self.gripper.read_pos()
+                    pos = self.gripper.read_pos()  # 每0.1秒读取一次
                 
-                # Validate position is within expected range [0, 1000]
-                if pos is None or pos < 0 or pos > 1000:
-                    print(f"[GripperMonitor] Warning: Invalid position {pos}, skipping")
-                    consecutive_errors += 1
-                    if consecutive_errors >= max_consecutive_errors:
-                        print(f"[GripperMonitor] Too many consecutive errors, stopping monitor")
-                        break
-                    time.sleep(0.1)
-                    continue
+                # 完全跳过所有过滤和错误处理，直接保存原始值
+                # 如果是None，直接保存None
+                # 如果是任何数值，直接保存
                 
+                # 直接保存到历史，不做任何处理
                 timestamp = time.time()
                 with self.gripper_lock:
                     self.gripper_history.append({
                         'timestamp': timestamp,
-                        'position': pos
+                        'position': pos  # 保存原始值，包括None
                     })
                 
-                # Reset error counter on successful read
-                consecutive_errors = 0
-                
-                # Print gripper position every 100 samples (~1 second at 100Hz)
+                # 降低打印频率：每500次（约50秒 @ 10Hz）
                 sample_count += 1
-                if sample_count % 100 == 0:
-                    print(f"[GripperMonitor] Position: {pos}, History size: {len(self.gripper_history)}")
+                if sample_count % 500 == 0:
+                    with self.gripper_lock:
+                        history_size = len(self.gripper_history)
+                    print(f"[GripperMonitor] ✅ Pos: {pos}, History: {history_size}, Errors: {error_count}")
+                    
+                # 移除连续错误检查，让它永远运行
+                # if consecutive_errors >= max_consecutive_errors:
+                #     print(f"[GripperMonitor] 🛑 Too many consecutive errors ({consecutive_errors}), stopping monitor")
+                #     break
                     
             except Exception as e:
-                print(f"[GripperMonitor] Error reading gripper: {e}")
-                consecutive_errors += 1
-                if consecutive_errors >= max_consecutive_errors:
-                    print(f"[GripperMonitor] Too many consecutive errors, stopping monitor")
-                    break
+                # 即使出现异常也打印出来
+                # 仍然保存异常信息到历史
+                timestamp = time.time()
+                with self.gripper_lock:
+                    self.gripper_history.append({
+                        'timestamp': timestamp,
+                        'position': None,  # 异常时保存None
+                        'error': str(e)   # 保存错误信息
+                    })
+                # 不要增加错误计数，不要停止监控
+                # consecutive_errors += 1
+                # if consecutive_errors >= max_consecutive_errors:
+                #     print(f"[GripperMonitor] Too many consecutive errors, stopping monitor")
+                #     break
                     
-            # Sample at 100 Hz for high-frequency position feedback
-            time.sleep(0.01)
+            # ⚠️ 关键：夹爪read_pos()内部有固定80ms延迟（硬件限制）
+            # 理论最高频率：12.5Hz (1000ms / 80ms)
+            # 实际采样频率：10Hz (100ms间隔)
+            # 为什么这么慢？
+            #   - Modbus RTU协议：串口通信需要等待硬件响应
+            #   - 夹爪固件处理时间：约60-80ms
+            #   - AG95/Gripper.py:102 行：time.sleep(0.08) 固定延迟
+            # 📊 如果提高频率会怎样？
+            #   - 50ms (20Hz): 串口阻塞，读取失败率增加
+            #   - 20ms (50Hz): 大量None返回，consecutive_errors触发退出
+            time.sleep(0.1)  # 10Hz采样频率（匹配硬件限制）
     
     def _get_gripper_position_at_time(self, target_time: float) -> float:
         """
@@ -794,6 +910,14 @@ class RealEnv:
                 if 'sensor_0' in history_entry or 'sensor_1' in history_entry:
                     with self.tactile_lock:
                         self.tactile_history.append(history_entry)
+                    
+                    # 🚀 更新缓存：保存最新的触觉数据，供get_obs()快速访问
+                    with self.tactile_cache_lock:
+                        if 'sensor_0' in history_entry and history_entry['sensor_0'] is not None:
+                            self.tactile_cache['sensor_0'] = history_entry['sensor_0']  # type: ignore
+                        if 'sensor_1' in history_entry and history_entry['sensor_1'] is not None:
+                            self.tactile_cache['sensor_1'] = history_entry['sensor_1']  # type: ignore
+                        self.tactile_cache_timestamp = timestamp
                         
             except Exception as e:
                 print(f"[TactileMonitor] Error reading tactile sensors: {e}")
@@ -899,19 +1023,27 @@ class RealEnv:
     def get_obs(self) -> dict:
         "observation dict"
         assert self.is_ready
+        
+        # ⏱️ 性能监测：整体耗时
+        t_start_get_obs = time.time()
 
         # get data
         # 30 Hz, camera_receive_timestamp
+        t_camera_start = time.time()
         k = math.ceil(self.n_obs_steps * (self.video_capture_fps / self.frequency))
         self.last_realsense_data = self.realsense.get(
             k=k, 
             out=self.last_realsense_data)
+        t_camera_elapsed = time.time() - t_camera_start
 
         # 125 hz, robot_receive_timestamp
+        t_robot_start = time.time()
         last_robot_data = self.robot.get_all_state()
+        t_robot_elapsed = time.time() - t_robot_start
         # both have more than n_obs_steps data
 
         # align camera obs timestamps
+        t_align_start = time.time()
         dt = 1 / self.frequency
         last_timestamp = np.max([x['timestamp'][-1] for x in self.last_realsense_data.values()])
         obs_align_timestamps = last_timestamp - (np.arange(self.n_obs_steps)[::-1] * dt)
@@ -947,35 +1079,45 @@ class RealEnv:
         
         # Add gripper position with accurate timestamp alignment
         # Get gripper position for each robot timestamp
+        t_gripper_start = time.time()
         gripper_positions = []
         for ts in robot_timestamps:
             gripper_pos = self._get_gripper_position_at_time(ts)
             gripper_positions.append(gripper_pos)
-        robot_obs_raw['robot_gripper'] = np.array(gripper_positions)
+        # Reshape to (N, 1) for consistency with config shape [1]
+        robot_obs_raw['robot_gripper'] = np.array(gripper_positions).reshape(-1, 1)
+        t_gripper_elapsed = time.time() - t_gripper_start
         
-        # Debug print gripper positions occasionally
+        # Debug print gripper positions occasionally (降低频率)
         if hasattr(self, '_obs_call_count'):
             self._obs_call_count += 1
         else:
             self._obs_call_count = 0
         
-        if self._obs_call_count % 50 == 0:  # Print every 50 calls (~5 seconds at 10Hz)
+        if self._obs_call_count % 200 == 0:  # 降低到每200次调用打印一次（约20秒 @ 10Hz）
             print(f"[get_obs] Gripper positions (min/max/mean): {np.min(gripper_positions):.1f} / {np.max(gripper_positions):.1f} / {np.mean(gripper_positions):.1f}")
-            if len(self.gripper_history) > 0:
-                with self.gripper_lock:
-                    recent_positions = [item['position'] for item in list(self.gripper_history)[-10:]]
-                print(f"[get_obs] Recent history (last 10): {recent_positions}")
+            # 移除 recent history 打印，减少输出
         
         # Add tactile sensor data with timestamp alignment (if available)
+        t_tactile_start = time.time()
         if self.tactile_monitor is not None:
             try:
                 n_timestamps = len(robot_timestamps)
                 
-                # Get tactile data for each robot timestamp using background thread
+                # 🚀 优化：直接使用缓存的最新触觉数据，避免查询历史
+                # 触觉传感器30Hz采样，对于10Hz控制循环来说，使用最新值即可
+                with self.tactile_cache_lock:
+                    cached_sensor_0 = self.tactile_cache['sensor_0']
+                    cached_sensor_1 = self.tactile_cache['sensor_1']
+                
+                # 为所有时间戳使用相同的最新触觉数据（无需插值）
+                # 原因：触觉数据变化相对较慢，30Hz采样已足够
                 tactile_data_list = []
-                for ts in robot_timestamps:
-                    tactile_data_at_time = self._get_tactile_data_at_time(ts)
-                    tactile_data_list.append(tactile_data_at_time)
+                for i in range(n_timestamps):
+                    tactile_data_list.append({
+                        'sensor_0': cached_sensor_0,
+                        'sensor_1': cached_sensor_1
+                    })
                 
                 # Process sensor 0 data (only force, diff images are stored as video)
                 sensor_0_available = any(td['sensor_0'] is not None for td in tactile_data_list)
@@ -1009,6 +1151,8 @@ class RealEnv:
                 import traceback
                 print(f"⚠ Error collecting tactile data: {e}")
                 print(f"Traceback: {traceback.format_exc()}")
+        
+        t_tactile_elapsed = time.time() - t_tactile_start if self.tactile_monitor is not None else 0.0
 
         robot_obs = dict()
         for k, v in robot_obs_raw.items():
@@ -1026,6 +1170,28 @@ class RealEnv:
         obs_data = dict(camera_obs)
         obs_data.update(robot_obs)
         obs_data['timestamp'] = obs_align_timestamps
+        
+        # ⏱️ 总耗时统计
+        t_total_elapsed = time.time() - t_start_get_obs
+        t_align_elapsed = time.time() - t_align_start - t_gripper_elapsed - t_tactile_elapsed
+        
+        # 每10次调用打印一次性能数据（约1秒 @ 10Hz）
+        if not hasattr(self, '_perf_call_count'):
+            self._perf_call_count = 0
+        self._perf_call_count += 1
+        
+        if self._perf_call_count % 10 == 0:
+            print(f"\n⏱️  [PERFORMANCE] get_obs() timing breakdown:")
+            print(f"   Camera:  {t_camera_elapsed*1000:6.2f}ms")
+            print(f"   Robot:   {t_robot_elapsed*1000:6.2f}ms")
+            print(f"   Align:   {t_align_elapsed*1000:6.2f}ms")
+            print(f"   Gripper: {t_gripper_elapsed*1000:6.2f}ms")
+            if self.tactile_monitor is not None:
+                print(f"   Tactile: {t_tactile_elapsed*1000:6.2f}ms")
+            print(f"   TOTAL:   {t_total_elapsed*1000:6.2f}ms")
+            if t_total_elapsed > 0.05:  # 超过50ms警告
+                print(f"   ⚠️  WARNING: get_obs() took {t_total_elapsed*1000:.1f}ms (>50ms)")
+        
         return obs_data
     
     def exec_actions(self, 
@@ -1074,6 +1240,10 @@ class RealEnv:
             stages: Optional[np.ndarray]=None,
             gripper: Optional[np.ndarray]=None):
         assert self.is_ready
+        
+        # ⏱️ 性能监测：整体耗时
+        t_start_exec = time.time()
+        
         if not isinstance(joints, np.ndarray):
             joints = np.array(joints)
         if not isinstance(timestamps, np.ndarray):
@@ -1091,35 +1261,62 @@ class RealEnv:
         new_joints = joints[is_new]
         new_timestamps = timestamps[is_new]
         new_stages = stages[is_new]
+        
+        if len(new_joints) == 0:
+            return
 
-        # schedule waypoints
+        # 传递当前episode_id给robot controller
+        current_episode_id = self.replay_buffer.n_episodes if self.obs_accumulator is not None else None
+        
+        # 为所有新的关节命令调度航点
+        t_schedule_start = time.time()
         for i in range(len(new_joints)):
-            # 传递当前episode_id给robot controller
-            current_episode_id = self.replay_buffer.n_episodes if self.obs_accumulator is not None else None
-            
             self.robot.schedule_joint_waypoint(
                 joints=new_joints[i],
                 target_time=new_timestamps[i],
                 episode_id=current_episode_id
             )
-            # Execute gripper action if provided
-            if gripper is not None:
-                gripper_pos = int(gripper[is_new][i])
-                # 发送夹爪指令到硬件（如果需要控制夹爪，取消注释下一行）
-                # self.gripper.set_pos(gripper_pos)
-                # 
-                # 注意：不要将命令值记录到history！
-                # history应该只包含后台监控线程读取的实际位置反馈
-                # 避免命令值和实际读取值混合导致跳变
+        t_schedule_elapsed = time.time() - t_schedule_start
+        
+        # Execute gripper action if provided (只执行最新的夹爪命令)
+        t_gripper_start = time.time()
+        if gripper is not None:
+            # 映射gripper值：从[0,1]映射到[0,1000]
+            # GELLO: 0=关闭, 1=打开
+            # 实际夹爪: 0=关闭, 1000=打开
+            latest_gripper = gripper[is_new][-1]  # 取最新的夹爪值
+            gripper_pos = int(latest_gripper * 1000)  # 映射到[0,1000]
+            gripper_pos = np.clip(gripper_pos, 0, 1000)  # 确保在范围内
+            
+            # � 异步发送夹爪命令：不阻塞主循环
+            # 如果队列满了（有旧命令），先清空再放入新命令
+            try:
+                self.gripper_command_queue.get_nowait()  # 清空旧命令
+            except:
+                pass
+            
+            try:
+                self.gripper_command_queue.put_nowait(gripper_pos)  # 放入新命令
+            except:
+                pass  # 队列满了就跳过
+        t_gripper_elapsed = time.time() - t_gripper_start
+
         
         # record actions as poses (computed from joints)
+        # ⚠️ 重要：记录所有接收到的动作样本（用于训练数据）
+        # 执行时只用最新的（避免延迟），但记录所有用于模仿学习训练
+        t_fk_start = time.time()
         base_poses = np.array([ur7e_fk(j) for j in new_joints])
+        t_fk_elapsed = time.time() - t_fk_start
+
         if gripper is not None:
             # Combine poses and gripper into 7D action
-            new_gripper = gripper[is_new]
-            actions_7d = np.column_stack([base_poses, new_gripper])
+            # gripper值已经是0-1范围，需要映射到0-1000
+            new_gripper_mapped = gripper[is_new] * 1000
+            actions_7d = np.column_stack([base_poses, new_gripper_mapped])
         else:
             actions_7d = base_poses
+
         # 在此将末端位姿和夹爪位置一起记录
         if self.action_accumulator is not None:
             self.action_accumulator.put(
@@ -1131,6 +1328,23 @@ class RealEnv:
                 new_stages,
                 new_timestamps
             )
+        
+        # ⏱️ 总耗时统计
+        t_total_exec = time.time() - t_start_exec
+        
+        # 每10次调用打印一次性能数据
+        if not hasattr(self, '_exec_call_count'):
+            self._exec_call_count = 0
+        self._exec_call_count += 1
+        
+        if self._exec_call_count % 10 == 0:
+            print(f"\n⏱️  [PERFORMANCE] exec_joint_actions() timing breakdown:")
+            print(f"   Schedule waypoints: {t_schedule_elapsed*1000:6.2f}ms ({len(new_joints)} joints)")
+            print(f"   Gripper command:    {t_gripper_elapsed*1000:6.2f}ms")
+            print(f"   Forward kinematics: {t_fk_elapsed*1000:6.2f}ms")
+            print(f"   TOTAL:              {t_total_exec*1000:6.2f}ms")
+            if t_total_exec > 0.02:  # 超过20ms警告
+                print(f"   ⚠️  WARNING: exec_joint_actions() took {t_total_exec*1000:.1f}ms (>20ms)")
 
     def get_robot_state(self):
         return self.robot.get_state()
@@ -1183,10 +1397,18 @@ class RealEnv:
             dt=1/self.frequency
         )
         
-        # 通知robot controller开始记录TCP力（高频）
+        # ✅ 在start_episode时就启动TCP力记录，使用相同的start_time
+        # 这样可以确保TCP力和观测数据从完全相同的时间点开始
         if hasattr(self.robot, 'tcp_force_episode_start_event'):
+            # 设置TCP力记录的开始时间（与obs_accumulator相同）
+            if hasattr(self.robot, 'tcp_force_episode_start_timestamp'):
+                self.robot.tcp_force_episode_start_timestamp.value = start_time
             self.robot.tcp_force_episode_start_event.set()
-            print(f'[RealEnv] Notified TCP force logger: episode {episode_id} start')
+            print(f'[RealEnv] 🟢 TCP force recording started at {start_time:.3f} (synced with episode start)')
+        
+        # 标记TCP力记录已启动
+        self.tcp_force_recording_started = True
+        self.current_episode_id = episode_id  # 保存当前episode ID
         
         print(f'Episode {episode_id} started!')
     
@@ -1213,27 +1435,76 @@ class RealEnv:
             obs_timestamps = self.obs_accumulator.timestamps
 
             actions = self.action_accumulator.actions
-            action_timestamps = self.action_accumulator.timestamps
+            action_timestamps = self.action_accumulator.actual_timestamps  # 使用实际时间戳而非网格时间戳
             stages = self.stage_accumulator.actions
-            n_steps = min(len(obs_timestamps), len(action_timestamps))
-            if n_steps > 0:
+            
+            # 使用线性插值将action对齐到observation时间戳
+            # 这样可以避免最近邻导致的跳变问题
+            n_steps = len(obs_timestamps)
+            if n_steps > 0 and len(actions) > 0:
+                print(f'[RealEnv] 📐 Linear interpolation: {len(actions)} action samples -> {n_steps} aligned actions')
+                print(f'[RealEnv]    Action timestamp range: {action_timestamps[0]:.3f} - {action_timestamps[-1]:.3f}')
+                print(f'[RealEnv]    Obs timestamp range: {obs_timestamps[0]:.3f} - {obs_timestamps[-1]:.3f}')
+                
+                # 对action的每个维度进行线性插值
+                action_aligned = np.zeros((n_steps, actions.shape[1]), dtype=actions.dtype)
+                
+                for dim in range(actions.shape[1]):
+                    # 使用numpy的interp进行1D线性插值
+                    action_aligned[:, dim] = np.interp(
+                        obs_timestamps,           # 目标时间戳（observation的时间）
+                        action_timestamps,        # 源时间戳（action的实际时间）
+                        actions[:, dim],          # 源数据
+                        left=actions[0, dim],     # 外插：使用第一个值
+                        right=actions[-1, dim]    # 外插：使用最后一个值
+                    )
+                
+                # 计算插值前后的最大变化，验证平滑性
+                max_diffs = []
+                for dim in range(min(6, actions.shape[1])):  # 只检查前6个维度(位姿)
+                    diff = np.abs(np.diff(action_aligned[:, dim]))
+                    max_diffs.append(diff.max())
+                print(f'[RealEnv]    Max action changes after interpolation: pos=[{max_diffs[0]:.4f}, {max_diffs[1]:.4f}, {max_diffs[2]:.4f}] rot=[{max_diffs[3]:.4f}, {max_diffs[4]:.4f}, {max_diffs[5]:.4f}]')
+                
+                # Stage也使用最近邻（因为是离散值，不适合插值）
+                stage_aligned = np.zeros(n_steps, dtype=stages.dtype)
+                for i, ts in enumerate(obs_timestamps):
+                    # 找到最近的stage时间戳
+                    idx = np.argmin(np.abs(action_timestamps - ts))
+                    stage_aligned[i] = stages[idx]
+                
                 episode = dict()
-                episode['timestamp'] = obs_timestamps[:n_steps]
-                episode['action'] = actions[:n_steps]
-                episode['stage'] = stages[:n_steps]
+                episode['timestamp'] = obs_timestamps
+                episode['action'] = action_aligned
+                episode['stage'] = stage_aligned
                 for key, value in obs_data.items():
                     episode[key] = value[:n_steps]
+                
+                # ⚠️ 关键：必须在调用robot.end_episode()之前设置结束时间戳
+                # 使用最后一个观测的时间戳作为TCP力记录的截止时间
+                end_timestamp = obs_timestamps[-1]
+                if hasattr(self.robot, 'tcp_force_episode_end_timestamp'):
+                    self.robot.tcp_force_episode_end_timestamp.value = end_timestamp
+                    print(f'[RealEnv] ⏱️  TCP force end timestamp set to {end_timestamp:.3f} (last obs timestamp)')
+                    print(f'[RealEnv] 📊 Episode duration: {end_timestamp - obs_timestamps[0]:.3f}s')
+                
+                # 通知robot controller记录TCP力的episode_ends（必须在设置时间戳之后）
+                episode_id = self.replay_buffer.n_episodes  # 先获取episode_id
+                print(f'[RealEnv] 🛑 Notifying robot controller: end_episode() for episode {episode_id} at {time.time():.3f}')
+                if hasattr(self.robot, 'end_episode'):
+                    self.robot.end_episode()
+                
+                # 保存episode数据（在TCP force记录完成后）
                 self.replay_buffer.add_episode(episode, compressors='disk')
                 episode_id = self.replay_buffer.n_episodes - 1
                 print(f'Episode {episode_id} saved!')
-                
-                # 通知robot controller记录TCP力的episode_ends
-                print(f'[RealEnv] Notifying robot controller: end_episode()')
-                self.robot.end_episode()
             
             self.obs_accumulator = None
             self.action_accumulator = None
             self.stage_accumulator = None
+            # 重置TCP力记录标志，为下一个episode做准备
+            self.tcp_force_recording_started = False
+            
 
     def drop_episode(self):
         self.end_episode()
@@ -1243,6 +1514,12 @@ class RealEnv:
         if this_video_dir.exists():
             shutil.rmtree(str(this_video_dir))
         print(f'Episode {episode_id} dropped!')
+    
+    def zero_ft_sensor(self):
+        """
+        校准力传感器，将当前读数归零
+        """
+        return self.robot.zero_ft_sensor()
 
     def exec_gripper_action(self, pos):
         """

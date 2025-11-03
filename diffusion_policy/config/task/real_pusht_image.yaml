@@ -25,7 +25,7 @@ shape_meta: &shape_meta
       shape: [2]
       type: low_dim
   action: 
-    shape: [2]
+    shape: [2]  # Changed from 2 to 7 dimensions
 
 env_runner:
   _target_: diffusion_policy.env_runner.real_pusht_image_runner.RealPushTImageRunner

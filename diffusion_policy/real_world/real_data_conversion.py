@@ -99,7 +99,10 @@ def real_data_to_replay_buffer(
     else:
         # estimate number of cameras
         episode_video_dir = in_video_dir.joinpath(str(0))
-        episode_video_paths = sorted(episode_video_dir.glob('*.mp4'), key=lambda x: int(x.stem))
+        # Filter only camera videos (numeric filenames), exclude tactile_*.mp4
+        all_video_paths = list(episode_video_dir.glob('*.mp4'))
+        camera_video_paths = [p for p in all_video_paths if p.stem.isdigit()]
+        episode_video_paths = sorted(camera_video_paths, key=lambda x: int(x.stem))
         camera_idxs = set(int(x.stem) for x in episode_video_paths)
         n_cameras = len(episode_video_paths)
     
@@ -117,7 +120,10 @@ def real_data_to_replay_buffer(
                 episode_video_dir = in_video_dir.joinpath(str(episode_idx))
                 episode_start = episode_starts[episode_idx]
 
-                episode_video_paths = sorted(episode_video_dir.glob('*.mp4'), key=lambda x: int(x.stem))
+                # Filter only camera videos (numeric filenames), exclude tactile_*.mp4
+                all_video_paths = list(episode_video_dir.glob('*.mp4'))
+                camera_video_paths = [p for p in all_video_paths if p.stem.isdigit()]
+                episode_video_paths = sorted(camera_video_paths, key=lambda x: int(x.stem))
                 this_camera_idxs = set(int(x.stem) for x in episode_video_paths)
                 if image_keys is None:
                     for i in this_camera_idxs - camera_idxs:

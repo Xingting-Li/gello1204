@@ -110,6 +110,10 @@ class RTDEInterpolationController(mp.Process):
         # 使用multiprocessing.Event以支持跨进程通信
         self.tcp_force_episode_end_event = mp.Event()  # Episode结束事件（用于通知TCP force线程）
         self.tcp_force_episode_start_event = mp.Event()  # Episode开始事件（用于通知TCP force线程）
+        
+        # 确保事件初始状态为未设置
+        self.tcp_force_episode_end_event.clear()
+        self.tcp_force_episode_start_event.clear()
 
         # build input queue
         example = {
@@ -243,6 +247,10 @@ class RTDEInterpolationController(mp.Process):
     
     def end_episode(self):
         """标记当前Episode结束，更新episode_ends"""
+        # 确保开始事件被清除，避免意外触发
+        if hasattr(self, 'tcp_force_episode_start_event') and self.tcp_force_episode_start_event is not None:
+            self.tcp_force_episode_start_event.clear()
+        
         # 通知TCP force logging线程记录episode结束
         if hasattr(self, 'tcp_force_episode_end_event') and self.tcp_force_episode_end_event is not None:
             self.tcp_force_episode_end_event.set()
@@ -335,49 +343,67 @@ class RTDEInterpolationController(mp.Process):
         print("[TCPForceLogger] Started high-frequency force logging at {}Hz".format(target_frequency))
         print("[TCPForceLogger] Waiting for episode start event...")
         
+        # 确保事件状态干净
+        self.tcp_force_episode_start_event.clear()
+        self.tcp_force_episode_end_event.clear()
+        
+        episode_start_count = 0
+        episode_end_count = 0
+        
         while not self.tcp_force_log_stop.is_set():
             loop_start = time.time()
             
             # 检查episode开始事件
             if not recording_enabled and self.tcp_force_episode_start_event.is_set():
                 recording_enabled = True
-                print("[TCPForceLogger] Episode recording started")
+                episode_start_count += 1
+                self.tcp_force_episode_start_event.clear()  # 清除事件，避免重复触发
+                print("[TCPForceLogger] Episode {} recording started at {:.3f}".format(episode_start_count, time.time()))
             
             # 检查episode结束事件
-            if recording_enabled and self.tcp_force_episode_end_event.is_set():
-                # Episode结束，先写入buffer数据
-                if tcp_force_data_buffer:
-                    forces = np.array([x['tcp_force'] for x in tcp_force_data_buffer])
-                    timestamps = np.array([x['timestamp'] for x in tcp_force_data_buffer])
+            if self.tcp_force_episode_end_event.is_set():
+                if recording_enabled:
+                    # Episode结束，先写入buffer数据
+                    if tcp_force_data_buffer:
+                        forces = np.array([x['tcp_force'] for x in tcp_force_data_buffer])
+                        timestamps = np.array([x['timestamp'] for x in tcp_force_data_buffer])
+                        
+                        old_len = len(tcp_force_store['tcp_force'])
+                        new_len = old_len + len(forces)
+                        tcp_force_store['tcp_force'].resize((new_len, 6))
+                        tcp_force_store['timestamp'].resize((new_len,))
+                        tcp_force_store['tcp_force'][old_len:new_len] = forces
+                        tcp_force_store['timestamp'][old_len:new_len] = timestamps
+                        tcp_force_data_buffer.clear()
                     
-                    old_len = len(tcp_force_store['tcp_force'])
-                    new_len = old_len + len(forces)
-                    tcp_force_store['tcp_force'].resize((new_len, 6))
-                    tcp_force_store['timestamp'].resize((new_len,))
-                    tcp_force_store['tcp_force'][old_len:new_len] = forces
-                    tcp_force_store['timestamp'][old_len:new_len] = timestamps
-                    tcp_force_data_buffer.clear()
-                
-                # 记录episode_ends（仅当本episode有数据时）
-                current_total_samples = len(tcp_force_store['tcp_force'])
-                # 检查：如果本episode至少有1个样本，才记录episode_ends
-                last_episode_end = tcp_force_episode_ends[-1] if tcp_force_episode_ends else 0
-                if current_total_samples > last_episode_end:
-                    tcp_force_episode_ends.append(current_total_samples)
-                    tcp_force_store.attrs['episode_ends'] = tcp_force_episode_ends
-                    current_episode_sample_count = 0  # 重置episode样本计数
+                    # 记录episode_ends（仅当本episode有数据时）
+                    current_total_samples = len(tcp_force_store['tcp_force'])
+                    # 检查：如果本episode至少有1个样本，才记录episode_ends
+                    last_episode_end = tcp_force_episode_ends[-1] if tcp_force_episode_ends else 0
+                    if current_total_samples > last_episode_end:
+                        tcp_force_episode_ends.append(current_total_samples)
+                        tcp_force_store.attrs['episode_ends'] = tcp_force_episode_ends
+                        current_episode_sample_count = 0  # 重置episode样本计数
+                        
+                        if self.verbose:
+                            print("[TCPForceLogger] Episode {} ended at sample {}".format(
+                                len(tcp_force_episode_ends)-1, current_total_samples))
+                    else:
+                        if self.verbose:
+                            print("[TCPForceLogger] WARNING: Ignoring episode end event - no samples recorded")
                     
-                    if self.verbose:
-                        print("[TCPForceLogger] Episode {} ended at sample {}".format(
-                            len(tcp_force_episode_ends)-1, current_total_samples))
+                    # 清除事件标志，停止当前episode记录
+                    self.tcp_force_episode_end_event.clear()
+                    # 确保开始事件也被清除，避免意外触发
+                    self.tcp_force_episode_start_event.clear()
+                    recording_enabled = False
+                    episode_end_count += 1
+                    print("[TCPForceLogger] Episode {} recording stopped at {:.3f}, total samples: {}".format(
+                        episode_end_count, time.time(), len(tcp_force_store['tcp_force'])))
                 else:
-                    if self.verbose:
-                        print("[TCPForceLogger] WARNING: Ignoring episode end event - no samples recorded")
-                
-                # 清除事件标志，停止当前episode记录
-                self.tcp_force_episode_end_event.clear()
-                recording_enabled = False
-                print("[TCPForceLogger] Episode recording stopped, waiting for next episode...")
+                    # 如果不在记录状态，但结束事件被设置，清除事件
+                    self.tcp_force_episode_end_event.clear()
+                    print("[TCPForceLogger] WARNING: Episode end event received but not recording at {:.3f}, clearing event".format(time.time()))
             
             # 只有在recording_enabled时才记录数据
             if not recording_enabled:

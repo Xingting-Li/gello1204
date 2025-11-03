@@ -49,7 +49,7 @@ from diffusion_policy.real_world.keystroke_counter import (
 @click.option('--robot_ip', '-ri', required=True, help="UR5's IP address e.g. 192.168.0.204")
 @click.option('--vis_camera_idx', default=0, type=int, help="Which RealSense camera to visualize (when using single camera mode).")
 @click.option('--multi_camera_vis', default=True, type=bool, help="Whether to show all cameras in a grid layout (True) or single camera (False).")
-@click.option('--init_joints', '-j', is_flag=True, default=False, help="Whether to initialize robot joint configuration in the beginning.")
+@click.option('--init_joints',default=True, help="Whether to initialize robot joint configuration in the beginning.")
 @click.option('--frequency', '-f', default=10, type=float, help="Control frequency in Hz.")
 @click.option('--command_latency', '-cl', default=0.01, type=float, help="Latency between receiving SapceMouse command to executing on Robot in Sec.")
 @click.option('--tcp_force_log_dir', default=None, type=str, help="Directory to save high-frequency TCP force logs (120Hz). If None, will use output/tcp_force.")
@@ -57,9 +57,9 @@ from diffusion_policy.real_world.keystroke_counter import (
 def main(output, robot_ip, vis_camera_idx, init_joints, frequency, command_latency, tcp_force_log_dir, tcp_force_frequency, multi_camera_vis):
     dt = 1/frequency
     
-    # 如果没有指定tcp_force_log_dir，默认使用output/tcp_force
+    # 如果没有指定tcp_force_log_dir，默认使用output目录（与replay_buffer.zarr同级）
     if tcp_force_log_dir is None:
-        tcp_force_log_dir = os.path.join(output, 'tcp_force')
+        tcp_force_log_dir = output
         print("TCP force logging enabled: {} @ {}Hz".format(tcp_force_log_dir, tcp_force_frequency))
     
     # 创建关节电流反馈队列（用于从robot传递给small_arm）
@@ -69,7 +69,10 @@ def main(output, robot_ip, vis_camera_idx, init_joints, frequency, command_laten
         with KeystrokeCounter() as key_counter, \
             SmallArm(
                 shm_manager=shm_manager,
-                current_feedback_queue=current_feedback_queue  # 传递队列给small_arm
+                current_feedback_queue=current_feedback_queue,  # 传递队列给small_arm
+                use_gello=True,  # 启用GELLO
+                gello_port=None,  # 自动检测端口（会自动使用/dev/ttyUSB0作为控制）
+                frequency=frequency  # 使用与主程序相同的频率
             ) as sm, \
             RealEnv(
                 output_dir=output, 
@@ -107,13 +110,38 @@ def main(output, robot_ip, vis_camera_idx, init_joints, frequency, command_laten
             env.realsense.set_white_balance(white_balance=5900)
 
             time.sleep(1.0)
+            
+            # 力传感器校准初始化
+            print('=' * 60)
+            print('正在校准力传感器...')
+            print('请确保机械臂处于自由状态，没有外力作用')
+            time.sleep(2.0)  # 给用户2秒时间看到提示
+            
+            if env.zero_ft_sensor():
+                print('✓ 力传感器校准成功！')
+            else:
+                print('✗ 力传感器校准失败，继续运行但力数据可能不准确')
+            
+            time.sleep(0.5)
+            print('=' * 60)
+            
             print('Ready!')
+            print('=' * 60)
+            print('控制说明:')
+            print('  GELLO设备会自动开始读取，直接移动GELLO即可控制UR机械臂')
+            print('  键盘 "C" - 开始录制')
+            print('  键盘 "S" - 停止录制')
+            print('  键盘 "Q" - 退出程序')
+            print('  空格键  - 切换stage')
+            print('=' * 60)
+            
             state = env.get_robot_state()
             target_pose = state['TargetTCPPose']
             t_start = time.monotonic()
             iter_idx = 0
             stop = False
             is_recording = False
+            
             while not stop:
                 # calculate timing
                 t_cycle_end = t_start + (iter_idx + 1) * dt
@@ -218,23 +246,54 @@ def main(output, robot_ip, vis_camera_idx, init_joints, frequency, command_laten
                 # 禁用GUI可视化，改用文本状态输出
                 # 原因：cv2.imshow()在offscreen模式下会导致Qt插件崩溃
                 # 如需可视化，建议使用my_real_robot_force_headless.py并查看保存的视频
-                if iter_idx % (int(frequency) * 5) == 0:  # 每5秒打印一次
+                if iter_idx % (int(frequency) * 10) == 0:  # 降低到每10秒打印一次
                     print("[Status] Episode: {}, Stage: {}, Recording: {}, Iter: {}".format(
                         episode_id, stage, is_recording, iter_idx))
 
                 precise_wait(t_sample)
+                
+                # ⏱️ 控制循环耗时监测（从采样后开始计时，不包括wait时间）
+                t_loop_start = time.time()
+                
                 # get teleop command
+                t_get_cmd_start = time.time()
                 joint_state = sm.get_joint_state()
                 # joint_state now has 7 values: 6 joints + 1 gripper
                 joints = joint_state[:6]
                 gripper_pos = joint_state[6]
+                t_get_cmd_elapsed = time.time() - t_get_cmd_start
 
                 # execute teleop command
+                t_exec_start = time.time()
                 env.exec_joint_actions(
                     joints=np.array([joints]), 
                     timestamps=np.array([t_command_target-time.monotonic()+time.time()]),
                     stages=np.array([stage]),
                     gripper=np.array([gripper_pos]))
+                t_exec_elapsed = time.time() - t_exec_start
+                
+                # ⏱️ 循环总耗时（不包括前面的wait）
+                t_loop_total = time.time() - t_loop_start
+                
+                # 每10次循环打印一次性能统计
+                if iter_idx % 10 == 0:
+                    # 使用monotonic时间计算剩余时间（与循环一致）
+                    t_wait_remaining = t_cycle_end - time.monotonic()
+                    print(f"\n⏱️  [MAIN LOOP] Iteration {iter_idx} timing:")
+                    print(f"   Get command:    {t_get_cmd_elapsed*1000:6.2f}ms")
+                    print(f"   Exec actions:   {t_exec_elapsed*1000:6.2f}ms")
+                    print(f"   Loop total:     {t_loop_total*1000:6.2f}ms (actual work)")
+                    print(f"   Wait remaining: {t_wait_remaining*1000:6.2f}ms (until next cycle)")
+                    print(f"   Expected cycle: {dt*1000:6.2f}ms ({frequency}Hz)")
+                    
+                    # 警告：如果实际工作时间超过周期的50%
+                    if t_loop_total > dt * 0.5:
+                        print(f"   ⚠️  WARNING: Work time {t_loop_total*1000:.1f}ms (>{dt*0.5*1000:.1f}ms, 50% of cycle)")
+                    
+                    # 严重警告：如果wait remaining为负（超时）
+                    if t_wait_remaining < 0:
+                        print(f"   🚨 CRITICAL: Missed deadline by {abs(t_wait_remaining)*1000:.1f}ms!")
+                
                 precise_wait(t_cycle_end)
                 iter_idx += 1
 
